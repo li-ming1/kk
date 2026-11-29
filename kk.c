@@ -7852,6 +7852,24 @@ static void config_read_file(struct config *cfg, const char *path)
             if (eq) {
                 struct str key = { s.p, (size_t)(eq - s.p) };
                 struct str val = { eq + 1, s.n - (size_t)(eq - s.p) - 1 };
+                /* the README documents `base_url = https://...`: spaces around
+                 * the '=' are layout, not data — trim both halves, or that
+                 * documented form parses to a key with a trailing space and a
+                 * value with a leading one */
+                while (key.n && (key.p[key.n - 1] == ' '
+                                 || key.p[key.n - 1] == '\t'))
+                    key.n--;
+                while (key.n && (key.p[0] == ' ' || key.p[0] == '\t')) {
+                    key.p++;
+                    key.n--;
+                }
+                while (val.n && (val.p[val.n - 1] == ' '
+                                 || val.p[val.n - 1] == '\t'))
+                    val.n--;
+                while (val.n && (val.p[0] == ' ' || val.p[0] == '\t')) {
+                    val.p++;
+                    val.n--;
+                }
                 char *v = str_dupz(val);
                 if (str_eqc(key, "base_url") && *v) {
                     free(cfg->base_url);
