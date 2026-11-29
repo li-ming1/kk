@@ -23,3 +23,21 @@ jobs:
 
       - name: Selftest
         run: .\kk.exe --selftest
+
+      # The flag contract the README documents: --version exits 0, an unknown
+      # flag exits 2, and a -p run with no key configured exits 1 with the
+      # setup message. APPDATA points at an empty sandbox so the runner's
+      # (absent) config cannot leak in a real key.
+      - name: CLI contract
+        shell: pwsh
+        run: |
+          .\kk.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version exited $LASTEXITCODE" }
+          .\kk.exe --bogus 2>$null
+          if ($LASTEXITCODE -ne 2) { throw "unknown flag must exit 2, got $LASTEXITCODE" }
+          $env:KK_API_KEY = $null
+          $env:OPENAI_API_KEY = $null
+          $env:APPDATA = "$env:RUNNER_TEMP\noconfig"
+          $env:LOCALAPPDATA = $env:APPDATA
+          .\kk.exe -p "hi" 2>$null
+          if ($LASTEXITCODE -ne 1) { throw "missing key must exit 1, got $LASTEXITCODE" }
