@@ -2,7 +2,7 @@
 
 **A coding agent that lives in your terminal. One C file, one `.exe`, no runtime.**
 
-`kk` is a Windows terminal coding agent: a single ~12k-line translation unit built with
+`kk` is a Windows terminal coding agent: a single ~12.7k-line translation unit built with
 MSVC against Win32 and the CRT. Transport, JSON, UTF-8, Markdown, terminal UI and
 session persistence are all hand-written. No package manager, no interpreter, no
 bundled runtime. It talks to any OpenAI-compatible `/chat/completions` endpoint that
@@ -16,7 +16,8 @@ kk -c                   continue the most recent session
 
 Three commitments shape the whole program:
 
-- **One file, one binary.** ~286 KB on disk, statically linked CRT, runs on a bare
+- **One file, one binary.** ~305 KB on disk (the selftest section included),
+  statically linked CRT, runs on a bare
   Windows box.
 - **Five tools, and nothing else.** `read`, `write`, `bash`, `find`, `grep`.
 - **Cost is displayed, never estimated.** Every turn ends with a line of real numbers
@@ -36,14 +37,16 @@ Three commitments shape the whole program:
 build.bat
 ```
 
-The script locates `vsdevcmd.bat` (edit `VSD` at the top if your Visual Studio lives
-elsewhere) and compiles with `/std:c11 /W4 /O1 /GL /MT /Zi /utf-8`, linking `/LTCG
+The script locates `vsdevcmd.bat` — vswhere first, then two known paths as
+fallbacks for unregistered installs (edit them if your Visual Studio lives
+elsewhere) — and compiles with `/std:c11 /W4 /O1 /GL /MT /Zi /utf-8`, linking `/LTCG
 /OPT:REF /OPT:ICF /MAP` into a static-CRT `kk.exe`.
 
 Two of those flags are load-bearing for the size. `/Zi` implies `/DEBUG` at link
 time, and `/DEBUG` switches `/OPT:REF` and `/OPT:ICF` off — roughly 480 KB of
 unfolded COMDATs then sit in `.text`. Re-enabling them is the default release
-shape; adding `/O1` takes it from 358 KB to 286 KB. `kk.map` is not incidental
+shape; adding `/O1` takes it from 358 KB to 286 KB — the selftest section since
+added brings the image to ~305 KB. `kk.map` is not incidental
 either: it is what turns the RVAs in a crash report back into function names
 offline.
 

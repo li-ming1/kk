@@ -2,12 +2,15 @@
 rem Build kk.exe with MSVC. Locates the Visual Studio dev environment, then
 rem compiles the single translation unit into a static-CRT self-contained exe.
 setlocal
-set "VSD=D:\Program Files\Common7\Tools\vsdevcmd.bat"
-if not exist "%VSD%" set "VSD=%ProgramFiles%\Microsoft Visual Studio\2022\Community\Common7\Tools\vsdevcmd.bat"
-rem last resort: whatever vswhere reports as the newest toolset install (CI
-rem images ship a different edition than the hardcoded paths above)
+rem vswhere first: the official locator, and the only one that works on CI
+rem images, whose VS edition matches no path below.
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if not exist "%VSD%" if exist "%VSWHERE%" for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSD=%%i\Common7\Tools\vsdevcmd.bat"
+if exist "%VSWHERE%" for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSD=%%i\Common7\Tools\vsdevcmd.bat"
+rem Known manual installs, kept as fallbacks: vswhere only sees registered
+rem setups, and an unregistered one must still build. Edit if your Visual
+rem Studio lives elsewhere.
+if not exist "%VSD%" set "VSD=D:\Program Files\Common7\Tools\vsdevcmd.bat"
+if not exist "%VSD%" set "VSD=%ProgramFiles%\Microsoft Visual Studio\2022\Community\Common7\Tools\vsdevcmd.bat"
 if not exist "%VSD%" (
     echo build.bat: vsdevcmd.bat not found; edit VSD in this script.
     exit /b 1
