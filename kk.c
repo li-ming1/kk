@@ -12698,6 +12698,260 @@ static void st_locked_read(void)
     free(path);
 }
 
+/* The wire format is the contract with every chat-completions endpoint:
+ * assert it byte for byte, so a formatting drift fails here instead of on a
+ * remote 400. The tools block must stay valid JSON naming exactly the five
+ * tools — it is re-sent on every round of every session. */
+static void st_wire(void)
+{
+    struct conversation cv;
+    conv_init(&cv);
+    struct buf b = BUF_INIT;
+    char *s;
+
+    msg_serialize(&b, conv_add(&cv, "user", "hi \"q\""), 1);
+    s = buf_detach(&b);
+    st_check(strcmp(s, "{\"role\":\"user\",\"content\":\"hi \\\"q\\\"\"}") == 0,
+             "wire: user message shape, escaped content");
+    free(s);
+
+    struct message *ma = conv_add_take(&cv, "assistant", xstrdup("ok"));
+    ma->calls = xcalloc(1, sizeof *ma->calls);
+    ma->n_calls = 1;
+    ma->calls[0].id = xstrdup("c1");
+    ma->calls[0].name = xstrdup("read");
+    ma->calls[0].args = xstrdup("{\"path\":\"a.txt\"}");
+    msg_serialize(&b, ma, 1);
+    s = buf_detach(&b);
+    st_check(strcmp(s, "{\"role\":\"assistant\",\"content\":\"ok\","
+                     "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+                     "\"function\":{\"name\":\"read\",\"arguments\":"
+                     "\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}") == 0,
+             "wire: assistant tool_calls shape, double-escaped arguments");
+    free(s);
+
+    struct message *mt = conv_add_take(&cv, "tool", xstrdup("file body"));
+    mt->tool_call_id = xstrdup("c1");
+    msg_serialize(&b, mt, 1);
+    s = buf_detach(&b);
+    st_check(strcmp(s, "{\"role\":\"tool\",\"content\":\"file body\","
+                     "\"tool_call_id\":\"c1\"}") == 0,
+             "wire: tool result shape");
+    free(s);
+    buf_free(&b);
+    conv_free(&cv);
+
+    const struct buf *tj = tools_json_block();
+    struct buf wrapped = BUF_INIT;
+    buf_appendc(&wrapped, '[');
+    buf_append_n(&wrapped, tj->p, tj->len);
+    buf_appendc(&wrapped, ']');
+    struct arena ta;
+    arena_init(&ta, 16384);
+    struct jnode *tv = json_parse(&ta, wrapped.p, wrapped.len);
+    st_check(tv && tv->tag == J_ARR, "wire: tools block parses as an array");
+    static const char *const want_names[]
+        = { "read", "write", "bash", "find", "grep" };
+    int names_ok = 1;
+    size_t nn = 0;
+    for (struct jnode *it = tv ? tv->head : NULL; it; it = it->next, nn++) {
+        if (nn >= 5) {
+            names_ok = 0;
+            break;
+        }
+        char *nm = jstr_dupz(jobj_get(jobj_get(it, "function"), "name"));
+        if (!nm || strcmp(nm, want_names[nn]) != 0)
+            names_ok = 0;
+        free(nm);
+    }
+    st_check(names_ok && nn == 5,
+             "wire: exactly read/write/bash/find/grep in order");
+    arena_free(&ta);
+    buf_free(&wrapped);
+}
+
+/* Save one conversation through the production writer and replay it through
+ * the production loader: --continue must rebuild exactly what was logged.
+ * The sandbox %LOCALAPPDATA% keeps the pointer file away from the real one;
+ * the process exits right after, so re-pointing the globals is safe. */
+static void st_session(void)
+{
+    char dir[512];
+    DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
+    if (!dn || dn >= sizeof dir)
+        return;
+    char *real_lapp = env_get("LOCALAPPDATA");
+    char *sandbox = xasprintf("%skk_selftest_sess", dir);
+    wchar_t *wsb = path_to_w(str_from_c(sandbox));
+    CreateDirectoryW(wsb, NULL);
+    free(wsb);
+    SetEnvironmentVariableA("LOCALAPPDATA", sandbox);
+    dirs_init();
+
+    struct conversation cv;
+    conv_init(&cv);
+    struct session_log sl;
+    session_open(&sl, 0, &cv);
+
+    session_log_message(&sl, conv_add(&cv, "user", "你好 \"kk\""));
+    struct message *ma = conv_add_take(&cv, "assistant", xstrdup("reading"));
+    ma->calls = xcalloc(1, sizeof *ma->calls);
+    ma->n_calls = 1;
+    ma->calls[0].id = xstrdup("call_9");
+    ma->calls[0].name = xstrdup("read");
+    ma->calls[0].args = xstrdup("{\"path\":\"a.txt\"}");
+    session_log_message(&sl, ma);
+    struct message *mt = conv_add_take(&cv, "tool", xstrdup("contents"));
+    mt->tool_call_id = xstrdup("call_9");
+    session_log_message(&sl, mt);
+
+    st_check(sl.path != NULL, "session: log path assigned on first write");
+    char *log_path = sl.path ? xstrdup(sl.path) : NULL;
+    session_close(&sl);
+
+    struct conversation cv2;
+    conv_init(&cv2);
+    int rc = log_path ? session_load(log_path, &cv2) : -1;
+    st_check(rc == 0 && cv2.msgs.n == 3,
+             "session: replay rebuilds all three records");
+    int same = rc == 0 && cv2.msgs.n == cv.msgs.n;
+    for (size_t i = 0; same && i < cv.msgs.n; i++) {
+        const struct message *x = &cv.msgs.p[i], *y = &cv2.msgs.p[i];
+        same = strcmp(x->role, y->role) == 0
+               && ((x->content && y->content
+                    && strcmp(x->content, y->content) == 0)
+                   || (!x->content && !y->content))
+               && x->n_calls == y->n_calls
+               && ((x->tool_call_id && y->tool_call_id
+                    && strcmp(x->tool_call_id, y->tool_call_id) == 0)
+                   || (!x->tool_call_id && !y->tool_call_id));
+        for (size_t k = 0; same && k < x->n_calls; k++)
+            same = strcmp(x->calls[k].id, y->calls[k].id) == 0
+                   && strcmp(x->calls[k].name, y->calls[k].name) == 0
+                   && strcmp(x->calls[k].args, y->calls[k].args) == 0;
+    }
+    st_check(same, "session: round-trip preserves roles, contents, calls");
+
+    conv_free(&cv);
+    conv_free(&cv2);
+    free(log_path);
+    SetEnvironmentVariableA("LOCALAPPDATA", real_lapp ? real_lapp : NULL);
+    free(real_lapp);
+    free(sandbox);
+}
+
+/* The encoding promise, end to end through the tool layer: a GBK file read
+ * shows real text, a replacement writes back in the file's own encoding, and
+ * the undo slot names the pre-image. The only GBK table the assertions rely
+ * on is the well-known one for the unchanged parts (AA, ，, BB); the replaced
+ * span is validated by transcoding the result back, so no recalled codepoint
+ * can make a false pass. */
+static void st_tool_gbk(void)
+{
+    char dir[512];
+    DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
+    if (!dn || dn >= sizeof dir)
+        return;
+    char *real_lapp = env_get("LOCALAPPDATA");
+    char *sandbox = xasprintf("%skk_selftest_tools", dir);
+    wchar_t *wsb = path_to_w(str_from_c(sandbox));
+    CreateDirectoryW(wsb, NULL);
+    free(wsb);
+    SetEnvironmentVariableA("LOCALAPPDATA", sandbox);
+    dirs_init();
+
+    char *tgt = xasprintf("%skk_gbk.txt", dir);
+    static const char gbk_orig[] = "AA\xA3\xAC\xD6\xD0\xCE\xC4" "BB\n";
+    st_check(file_write_all(str_from_c(tgt), gbk_orig, 11) == 0,
+             "tool: GBK fixture written");
+
+    struct arena ta;
+    arena_init(&ta, 8192);
+    struct buf ap = BUF_INIT;
+    json_escape_append(&ap, tgt, strlen(tgt)); /* JSON-string-escape the path */
+
+    /* the parser is zero-copy: the args JSON string must outlive the call */
+    char *rargs = xasprintf("{\"path\":\"%s\"}", ap.p);
+    struct jnode *ra = json_parse(&ta, rargs, strlen(rargs));
+    char *rres = tool_read(ra, NULL);
+    st_check(rres && strstr(rres, "\xE4\xB8\xAD\xE6\x96\x87") != NULL,
+             "tool: read shows the GBK file as real UTF-8 text");
+    free(rres);
+    free(rargs);
+
+    char *wargs = xasprintf("{\"path\":\"%s\",\"old_string\":\"%s\","
+                            "\"content\":\"%s\"}", ap.p,
+                            "\xE4\xB8\xAD\xE6\x96\x87",  /* 中文 */
+                            "\xE6\x96\x87\xE5\xAD\x97"); /* 文字 */
+    struct jnode *wa = json_parse(&ta, wargs, strlen(wargs));
+    char *wres = tool_write(wa, NULL);
+    st_check(wres && strstr(wres, "(1 replacement)") != NULL,
+             "tool: replace reports one replacement");
+    free(wres);
+    free(wargs);
+
+    size_t rn = 0;
+    char *raw = file_read_all(str_from_c(tgt), &rn);
+    st_check(raw && rn == 11 && memcmp(raw, "AA\xA3\xAC", 4) == 0
+             && memcmp(raw + 8, "BB\n", 3) == 0,
+             "tool: untouched bytes keep their original encoding");
+    char *check = raw ? xstrndup(raw, rn) : NULL;
+    size_t cn = rn;
+    int re = check ? transcode_to_utf8(&check, &cn) : 0;
+    st_check(re == 1 && cn == 14
+             && memcmp(check,
+                       "AA\xEF\xBC\x8C\xE6\x96\x87\xE5\xAD\x97" "BB\n",
+                       14) == 0,
+             "tool: the file re-reads as GBK for exactly the edited text");
+    free(check);
+    free(raw);
+
+    /* the undo net ran underneath: slot keyed by the full path holds the
+     * pre-image */
+    wchar_t *wt = path_to_w(str_from_c(tgt));
+    wchar_t fullw[32768];
+    DWORD fn = GetFullPathNameW(wt, 32768, fullw, NULL);
+    free(wt);
+    char *slotp = xasprintf("%s\\undo\\%08x", g_localapp_dir,
+                            undo_hash(fullw, fn));
+    wchar_t *wslot = path_to_w(str_from_c(slotp));
+    st_check(GetFileAttributesW(wslot) != INVALID_FILE_ATTRIBUTES,
+             "tool: the pre-image was kept in the undo slot");
+    size_t sn = 0;
+    char *sc = file_read_all(str_from_c(slotp), &sn);
+    st_check(sc && sn == 11 && memcmp(sc, gbk_orig, 11) == 0,
+             "tool: undo slot holds the original GBK bytes");
+    free(sc);
+    free(wslot);
+    free(slotp);
+
+    /* create path: no undo slot (nothing existed), file lands as UTF-8 */
+    char *cnf = xasprintf("%skk_new.txt", dir);
+    buf_reset(&ap);
+    json_escape_append(&ap, cnf, strlen(cnf));
+    char *cargs = xasprintf("{\"path\":\"%s\",\"content\":\"hi\"}", ap.p);
+    struct jnode *ca = json_parse(&ta, cargs, strlen(cargs));
+    char *cres = tool_write(ca, NULL);
+    st_check(cres && strstr(cres, "wrote 2 bytes") != NULL,
+             "tool: create reports the byte count");
+    free(cres);
+    size_t cn2 = 0;
+    char *cdata = file_read_all(str_from_c(cnf), &cn2);
+    st_check(cdata && cn2 == 2 && memcmp(cdata, "hi", 2) == 0,
+             "tool: created file holds the content");
+    free(cdata);
+    DeleteFileW(path_to_w(str_from_c(cnf)));
+    free(cnf);
+    free(cargs);
+    buf_free(&ap);
+    arena_free(&ta);
+    DeleteFileW(path_to_w(str_from_c(tgt)));
+    free(tgt);
+    SetEnvironmentVariableA("LOCALAPPDATA", real_lapp ? real_lapp : NULL);
+    free(real_lapp);
+    free(sandbox);
+}
+
 static void st_config(void)
 {
     char dir[512];
@@ -12881,6 +13135,9 @@ static int selftest_run(void)
     st_locked_read();
     st_config();
     st_delta();
+    st_wire();
+    st_session();
+    st_tool_gbk();
 
     out_printf("selftest: %d checks, %d failed\r\n", st_total, st_failed);
     return st_failed ? 1 : 0;
