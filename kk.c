@@ -5577,6 +5577,22 @@ static char *file_read_head(struct str path, size_t cap, size_t *out_len)
     return file_slurp(path, out_len, NULL, NULL, 0, cap);
 }
 
+/* Create every missing directory along a wide path, one component at a time
+ * (CreateDirectoryW does not build parents). Best effort: the caller's
+ * CreateFile or CopyFile surfaces any failure. Mutates its argument. */
+static void dirs_create_chain(wchar_t *w)
+{
+    for (wchar_t *c = w + 1; *c; c++) {
+        if (*c == L'\\' || *c == L'/') {
+            wchar_t save = *c;
+            *c = 0;
+            CreateDirectoryW(w, NULL);
+            *c = save;
+        }
+    }
+    CreateDirectoryW(w, NULL);
+}
+
 static int file_write_all(struct str path, const char *data, size_t n)
 {
     /* create parent directories, one level per separator */
@@ -5587,15 +5603,7 @@ static int file_write_all(struct str path, const char *data, size_t n)
     if (slash && slash != path.p) {
         struct str dir = { path.p, (size_t)(slash - path.p) };
         wchar_t *wdir = path_to_w(dir); /* also normalizes '/' */
-        for (wchar_t *c = wdir + 1; *c; c++) {
-            if (*c == L'\\' || *c == L'/') {
-                wchar_t save = *c;
-                *c = 0;
-                CreateDirectoryW(wdir, NULL);
-                *c = save;
-            }
-        }
-        CreateDirectoryW(wdir, NULL);
+        dirs_create_chain(wdir);
         free(wdir);
     }
 
@@ -7766,7 +7774,9 @@ static char *undo_keep(struct str path)
     uint32_t h = undo_hash(full, n);
     char *dir = xasprintf("%s\\undo", g_localapp_dir);
     wchar_t *wdir = path_to_w(str_from_c(dir));
-    CreateDirectoryW(wdir, NULL);
+    dirs_create_chain(wdir); /* the whole chain: a fresh machine has no
+                              * %LOCALAPPDATA%\kk yet when the first wrong
+                              * write needs its net */
     free(wdir);
     char *owner = utf8_from_w(full);
     if (!owner) {
