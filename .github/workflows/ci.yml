@@ -1,0 +1,25 @@
+name: ci
+
+# Every push to main and every PR: build at /W4, plus /WX through the CL
+# environment variable so a new warning fails CI without touching the flags a
+# local build.bat uses, then run the pure-function selftest. fff.dll is not
+# fetched here: find/grep degrade gracefully without it and --selftest never
+# loads it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CL: /WX
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build kk.exe
+        run: cmd /c build.bat
+
+      - name: Selftest
+        run: .\kk.exe --selftest
