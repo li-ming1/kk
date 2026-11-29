@@ -99,6 +99,12 @@ value-taking flag with no value, exits `2`. A turn cancelled with Ctrl+C exits `
 `find` and `grep` need `fff.dll`. Without it they fail with a one-line explanation and
 the agent falls back to shell pipelines — everything else keeps working.
 
+A `write` over an existing file keeps the previous bytes in `%LOCALAPPDATA%\kk\undo\`
+— one slot per file, 4 MB cap — and names the copy in its result, so a wrong edit is
+recoverable with `read` and `bash` rather than lost. A replacement inside a non-UTF-8
+file leaves that file in its own encoding: one line changes, the other ten thousand
+do not get re-encoded.
+
 What surrounds the tools in the system prompt:
 
 - **`AGENTS.md`**, collected from the working directory upward, parent-first.
@@ -127,7 +133,7 @@ fences, lists, tables, CJK and emoji widths.
 | `Ctrl+C` | cancel the running turn, clear the draft, or quit |
 | `Ctrl+D` | quit |
 | `Ctrl+V` | paste clipboard text, or an image as a path |
-| `Ctrl+Z` | undo the last destructive edit |
+| `Ctrl+Z` | undo the last draft edit in the composer |
 | `Ctrl+A` / `Ctrl+E` | move to line start / line end |
 | `Ctrl+U` / `Ctrl+W` | kill line / kill word |
 | `Ctrl+P` / `Ctrl+N` | history back / forward |

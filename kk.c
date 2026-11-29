@@ -1421,22 +1421,31 @@ static size_t visible_width(const char *s, size_t n)
 
 /* Make a byte buffer valid UTF-8: when it isn't, transcode from the console
  * output codepage (native tools emit GBK on zh-CN machines). */
-static void transcode_to_utf8(char **pdata, size_t *plen)
+/* The codepage a non-UTF-8 file is read as. Both directions have to agree, or
+ * a replacement round-trips through a different encoding than it came in. */
+static UINT legacy_cp(void)
+{
+    UINT cp = GetConsoleOutputCP();
+    return cp ? cp : CP_OEMCP;
+}
+
+/* Returns 1 when it actually re-encoded, so a caller that writes the data back
+ * can restore the encoding it found instead of silently converting the file. */
+static int transcode_to_utf8(char **pdata, size_t *plen)
 {
     char *data = *pdata;
     size_t len = *plen;
     if (!len || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
                                     (int)len, NULL, 0) != 0)
-        return;
-    UINT cp = GetConsoleOutputCP();
-    if (!cp)
-        cp = CP_OEMCP;
+        return 0;
+    UINT cp = legacy_cp();
     int wn = MultiByteToWideChar(cp, 0, data, (int)len, NULL, 0);
     if (wn <= 0)
-        return;
+        return 0;
     wchar_t *w = xmalloc((size_t)wn * sizeof(wchar_t));
     MultiByteToWideChar(cp, 0, data, (int)len, w, wn);
     int un = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
+    int done = 0;
     if (un > 0) {
         char *u = xmalloc((size_t)un + 1);
         WideCharToMultiByte(CP_UTF8, 0, w, wn, u, un, NULL, NULL);
@@ -1446,8 +1455,40 @@ static void transcode_to_utf8(char **pdata, size_t *plen)
         free(data);
         *pdata = u;
         *plen = (size_t)un;
+        done = 1;
     }
     free(w);
+    return done;
+}
+
+/* The reverse, for a replacement inside a file that was not UTF-8: the rest of
+ * the file must stay in the encoding it was found in. NULL when a character
+ * would not survive, so the caller refuses instead of writing '?' over it. */
+static char *transcode_from_utf8(const char *u, size_t n, size_t *out_len)
+{
+    *out_len = 0;
+    if (!n)
+        return xstrdup(""); /* emptying a file is a legal edit, not a loss */
+    int wn = MultiByteToWideChar(CP_UTF8, 0, u, (int)n, NULL, 0);
+    if (wn <= 0)
+        return NULL;
+    wchar_t *w = xmalloc((size_t)wn * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, u, (int)n, w, wn);
+    UINT cp = legacy_cp();
+    int bn = WideCharToMultiByte(cp, 0, w, wn, NULL, 0, NULL, NULL);
+    char *b = bn > 0 ? xmalloc((size_t)bn + 1) : NULL;
+    BOOL lost = FALSE;
+    if (b) {
+        WideCharToMultiByte(cp, 0, w, wn, b, bn, NULL, &lost);
+        b[bn] = '\0';
+        *out_len = (size_t)bn;
+    }
+    free(w);
+    if (lost) {
+        free(b);
+        return NULL;
+    }
+    return b;
 }
 
 /* ==========================================================================
@@ -5218,6 +5259,7 @@ static char *tool_write(const struct jnode *args, struct tool_img *img);
 static char *tool_bash(const struct jnode *args, struct tool_img *img);
 static char *tool_find(const struct jnode *args, struct tool_img *img);
 static char *tool_grep(const struct jnode *args, struct tool_img *img);
+static char *undo_keep(struct str path);
 
 /* the tool registry: adding a tool is one row here plus its exec fn */
 static const struct tool_spec KK_TOOLS[] = {
@@ -5471,14 +5513,22 @@ static char *file_slurp(struct str path, size_t *out_len, int *locked,
     DWORD share = locked ? 0 : (FILE_SHARE_READ | FILE_SHARE_WRITE);
     HANDLE f = CreateFileW(w, GENERIC_READ, share, NULL, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, NULL);
-    free(w);
     if (locked)
         *locked = 0;
-    if (f == INVALID_HANDLE_VALUE) {
-        if (locked && GetLastError() == ERROR_SHARING_VIOLATION)
-            *locked = 1;
-        return NULL;
+    if (f == INVALID_HANDLE_VALUE && locked
+        && GetLastError() == ERROR_SHARING_VIOLATION) {
+        /* An editor holding the file open is the normal state of a file being
+         * worked on, not a reason to refuse to read it. The exclusive open
+         * stays the fast path — one syscall answers both questions — and only
+         * the violation pays for a second. locked stays set: the write path's
+         * rename over a file someone else holds really would fail. */
+        *locked = 1;
+        f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
+    free(w);
+    if (f == INVALID_HANDLE_VALUE)
+        return NULL;
     LARGE_INTEGER sz;
     int sized = GetFileSizeEx(f, &sz) != 0;
     if (!sized || (cap && sz.QuadPart > cap)) {
@@ -6661,7 +6711,8 @@ static char *tool_read(const struct jnode *args, struct tool_img *img)
                                (int)path.n, path.p,
                                too_big / (1024 * 1024));
         else if (locked)
-            result = xstrdup("error: file is locked by another process");
+            result = xasprintf("error: '%.*s' is locked by another process",
+                               (int)path.n, path.p);
         else
             result = xasprintf("error: cannot read '%.*s'", (int)path.n,
                                path.p);
@@ -6765,6 +6816,8 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
     int replace_all = ra && ra->tag == J_TRUE;
     char *result = NULL;
     char *data = NULL;
+    char *encoded = NULL;
+    char *undo = NULL;
     struct buf out = BUF_INIT;
     struct buf crlf_old = BUF_INIT, crlf_new = BUF_INIT;
 
@@ -6775,17 +6828,24 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
     if (!args_has(args, "old_string")) {
         /* create or overwrite the whole file */
         if (file_locked(path)) {
-            result = xstrdup("error: file is locked by another process");
+            result = xasprintf("error: '%.*s' is locked by another process; "
+                               "close it in the editor and retry",
+                               (int)path.n, path.p);
             goto cleanup;
         }
+        undo = undo_keep(path);
         if (file_write_all(path, content.p, content.n) != 0) {
             result = xasprintf("error: cannot write '%.*s'", (int)path.n,
                                path.p);
             goto cleanup;
         }
         fff_note_write();
-        result = xasprintf("wrote %zu bytes to %.*s", content.n, (int)path.n,
-                           path.p);
+        struct buf msg = BUF_INIT;
+        buf_appendf(&msg, "wrote %zu bytes to %.*s", content.n, (int)path.n,
+                    path.p);
+        if (undo)
+            buf_appendf(&msg, "\n  previous copy: %s", undo);
+        result = buf_detach(&msg);
         goto cleanup;
     }
     /* precise replace: old_string must appear exactly once unless
@@ -6816,14 +6876,16 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
     data = file_read_excl(path, &len, &locked, NULL);
     if (!data) {
         result = locked
-                     ? xstrdup("error: file is locked by another process")
+                     ? xasprintf("error: '%.*s' is locked by another process; "
+                                 "close it in the editor and retry",
+                                 (int)path.n, path.p)
                      : xasprintf("error: cannot read '%.*s'", (int)path.n,
                                  path.p);
         goto cleanup;
     }
     /* invalid UTF-8 on disk (GBK etc.): transcode in memory so old_string
-     * matching works; the file is written back as UTF-8 */
-    transcode_to_utf8(&data, &len);
+     * matching works, then put the file back in the encoding it was found in */
+    int reencoded = transcode_to_utf8(&data, &len);
 
     struct str oldv = old_s, newv = content;
     size_t count = mem_count(data, len, oldv.p, oldv.n);
@@ -6869,7 +6931,21 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
             break;
         }
     }
-    int rc = file_write_all(path, out.p, out.len);
+    const char *wire = out.p;
+    size_t wirelen = out.len;
+    if (reencoded) {
+        encoded = transcode_from_utf8(out.p, out.len, &wirelen);
+        if (!encoded) {
+            result = xasprintf("error: '%.*s' is not UTF-8 and the replacement "
+                               "holds characters its encoding cannot "
+                               "represent; the file is unchanged",
+                               (int)path.n, path.p);
+            goto cleanup;
+        }
+        wire = encoded;
+    }
+    undo = undo_keep(path);
+    int rc = file_write_all(path, wire, wirelen);
     if (rc == 0 && fff_ok && fff_inst)
         fff_note_write(); /* refresh the index */
     /* compact diff: show what changed for the user and the model */
@@ -6879,6 +6955,8 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
                     path.p, count, count == 1 ? "" : "s");
         append_diff_side(&msg, '-', oldv);
         append_diff_side(&msg, '+', newv);
+        if (undo)
+            buf_appendf(&msg, "  previous copy: %s\n", undo);
         result = buf_detach(&msg);
     } else {
         result = xasprintf("error: cannot write '%.*s'", (int)path.n, path.p);
@@ -6887,6 +6965,8 @@ static char *tool_write(const struct jnode *args, struct tool_img *img_)
 cleanup:
     buf_free(&out);
     free(data);
+    free(encoded);
+    free(undo);
     buf_free(&crlf_old);
     buf_free(&crlf_new);
     buf_free(&a.b);
@@ -7610,6 +7690,50 @@ static void dirs_init(void)
     g_localapp_dir = xasprintf("%s\\kk", localapp ? localapp : ".");
     free(appdata);
     free(localapp);
+}
+
+/* The pre-image of a file about to be replaced, so a wrong write is recoverable
+ * through the tools that already exist: the write result names the copy, and
+ * read or bash can fetch it. One slot per target path, so repeat edits overwrite
+ * their own slot instead of piling up. Best effort — a failed copy must not stop
+ * the write, and NULL means the result says nothing about a net. */
+#define UNDO_MAX_BYTES (4u * 1024 * 1024)
+static char *undo_keep(struct str path)
+{
+    wchar_t *w = path_to_w(path);
+    wchar_t full[32768];
+    DWORD cap = (DWORD)(sizeof full / sizeof *full);
+    DWORD n = GetFullPathNameW(w, cap, full, NULL);
+    free(w);
+    if (!n || n >= cap)
+        return NULL;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(full, GetFileExInfoStandard, &fa))
+        return NULL; /* no target yet: a create has nothing to keep */
+    if (fa.nFileSizeHigh || fa.nFileSizeLow > UNDO_MAX_BYTES)
+        return NULL;
+    /* FNV-1a over the case-folded full path: two spellings of one Windows path
+     * must land in one slot */
+    uint32_t h = 2166136261u;
+    for (DWORD i = 0; i < n; i++) {
+        wchar_t c = full[i];
+        h ^= (uint32_t)(c >= L'A' && c <= L'Z' ? c + 32 : c);
+        h *= 16777619u;
+    }
+    char *dir = xasprintf("%s\\undo", g_localapp_dir);
+    wchar_t *wdir = path_to_w(str_from_c(dir));
+    CreateDirectoryW(wdir, NULL);
+    free(wdir);
+    char *slot = xasprintf("%s\\%08x", dir, h);
+    free(dir);
+    wchar_t *wslot = path_to_w(str_from_c(slot));
+    BOOL ok = CopyFileW(full, wslot, FALSE);
+    free(wslot);
+    if (!ok) {
+        free(slot);
+        return NULL;
+    }
+    return slot;
 }
 
 /* Read key=value lines. '#' starts a comment. Values may contain '='. */
@@ -9698,7 +9822,7 @@ static enum edit_result edit_line(struct editor *e, char **out)
             edit_paste_clipboard(e);
             edit_repaint(e);
             break;
-        case 0x1A: /* Ctrl+Z: undo the last destructive edit */
+        case 0x1A: /* Ctrl+Z: undo the last draft edit */
             editor_undo(e);
             break;
         case 0x01: /* Ctrl+A: line start */
