@@ -1422,9 +1422,16 @@ static size_t visible_width(const char *s, size_t n)
 /* Make a byte buffer valid UTF-8: when it isn't, transcode from the console
  * output codepage (native tools emit GBK on zh-CN machines). */
 /* The codepage a non-UTF-8 file is read as. Both directions have to agree, or
- * a replacement round-trips through a different encoding than it came in. */
+ * a replacement round-trips through a different encoding than it came in.
+ * The console guess fits the common case (native tools emit what the console
+ * is set to), but a file's encoding is a fact about the file, so KK_LEGACY_CP
+ * names it outright — GBK files on a 437 console, Shift-JIS archives, tests
+ * that need one answer on every machine. */
 static UINT legacy_cp(void)
 {
+    int64_t forced = env_i64("KK_LEGACY_CP", 1, 0);
+    if (forced && forced <= 65535)
+        return (UINT)forced;
     UINT cp = GetConsoleOutputCP();
     return cp ? cp : CP_OEMCP;
 }

@@ -74,6 +74,7 @@ model    = gpt-4o
 | `KK_IMG_MAX_BYTES` | 8 MB | Cap on a pasted image's base64 length |
 | `KK_DUMP_REQ=<path>` | — | Overwrite that file with every request body, verbatim |
 | `KK_FORCE_CONSOLE` | — | Emit VT even when stdout is redirected (for testing) |
+| `KK_LEGACY_CP=<n>` | — | Codepage a non-UTF-8 file is read as (decimal). Overrides the console guess — for GBK files on a 437 console, Shift-JIS archives, tests that need one answer everywhere |
 | `KK_GOAL_ROUNDS` | 50 | Max rounds before a goal run stops itself |
 | `KK_GOAL_MINUTES` | 60 | Max wall-clock minutes for a goal run |
 | `KK_GOAL_TOKENS` | 5000000 | Max cumulative in+out tokens for a goal run |
