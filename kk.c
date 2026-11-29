@@ -5530,8 +5530,14 @@ static char *file_slurp(struct str path, size_t *out_len, int *locked,
          * the violation pays for a second. locked stays set: the write path's
          * rename over a file someone else holds really would fail. */
         *locked = 1;
-        f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        f = CreateFileW(w, GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        /* a failed retry for any other reason is not evidence of a lock, and
+         * the message would blame the wrong process */
+        if (f == INVALID_HANDLE_VALUE
+            && GetLastError() != ERROR_SHARING_VIOLATION)
+            *locked = 0;
     }
     free(w);
     if (f == INVALID_HANDLE_VALUE)
