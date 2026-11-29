@@ -7708,9 +7708,47 @@ static void dirs_init(void)
 /* The pre-image of a file about to be replaced, so a wrong write is recoverable
  * through the tools that already exist: the write result names the copy, and
  * read or bash can fetch it. One slot per target path, so repeat edits overwrite
- * their own slot instead of piling up. Best effort — a failed copy must not stop
- * the write, and NULL means the result says nothing about a net. */
+ * their own slot instead of piling up. The index is a 32-bit FNV-1a of the
+ * case-folded path — small enough that two distinct paths can collide — so each
+ * slot carries a .meta label naming its owner, and a path whose hash lands on
+ * someone else's slot takes the next free sibling instead of clobbering it.
+ * Best effort — a failed copy must not stop the write, and NULL means the
+ * result says nothing about a net. */
 #define UNDO_MAX_BYTES (4u * 1024 * 1024)
+
+/* FNV-1a over the case-folded full path: two spellings of one Windows path
+ * must land in one slot. */
+static uint32_t undo_hash(const wchar_t *full, DWORD n)
+{
+    uint32_t h = 2166136261u;
+    for (DWORD i = 0; i < n; i++) {
+        wchar_t c = full[i];
+        h ^= (uint32_t)(c >= L'A' && c <= L'Z' ? c + 32 : c);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Does the owner label stored in a slot's .meta name this path? ASCII-folded,
+ * matching the hash's fold; beyond ASCII byte equality is enough, because both
+ * spellings went through utf8_from_w of GetFullPathNameW output. */
+static int undo_meta_is(const char *meta, size_t n, const char *owner)
+{
+    size_t on = strlen(owner);
+    if (n != on)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char a = meta[i], b = owner[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b + 32);
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
 static char *undo_keep(struct str path)
 {
     wchar_t *w = path_to_w(path);
@@ -7725,27 +7763,67 @@ static char *undo_keep(struct str path)
         return NULL; /* no target yet: a create has nothing to keep */
     if (fa.nFileSizeHigh || fa.nFileSizeLow > UNDO_MAX_BYTES)
         return NULL;
-    /* FNV-1a over the case-folded full path: two spellings of one Windows path
-     * must land in one slot */
-    uint32_t h = 2166136261u;
-    for (DWORD i = 0; i < n; i++) {
-        wchar_t c = full[i];
-        h ^= (uint32_t)(c >= L'A' && c <= L'Z' ? c + 32 : c);
-        h *= 16777619u;
-    }
+    uint32_t h = undo_hash(full, n);
     char *dir = xasprintf("%s\\undo", g_localapp_dir);
     wchar_t *wdir = path_to_w(str_from_c(dir));
     CreateDirectoryW(wdir, NULL);
     free(wdir);
-    char *slot = xasprintf("%s\\%08x", dir, h);
-    free(dir);
-    wchar_t *wslot = path_to_w(str_from_c(slot));
-    BOOL ok = CopyFileW(full, wslot, FALSE);
-    free(wslot);
-    if (!ok) {
-        free(slot);
+    char *owner = utf8_from_w(full);
+    if (!owner) {
+        free(dir);
         return NULL;
     }
+    /* the first sibling whose bytes are free or already labeled for this path;
+     * an unlabeled slot is someone else's with a lost label, so it is skipped
+     * rather than adopted */
+    char *slot = NULL, *metapath = NULL;
+    wchar_t *wslot = NULL, *wmeta = NULL;
+    for (int i = 1; i <= 9 && !slot; i++) {
+        char *cand = i == 1 ? xasprintf("%s\\%08x", dir, h)
+                            : xasprintf("%s\\%08x~%d", dir, h, i);
+        char *meta = xasprintf("%s.meta", cand);
+        wchar_t *wcand = path_to_w(str_from_c(cand));
+        wchar_t *wmcand = path_to_w(str_from_c(meta));
+        int taken = GetFileAttributesW(wcand) != INVALID_FILE_ATTRIBUTES;
+        int ours = 0;
+        if (taken) {
+            size_t mn = 0;
+            char *m = file_read_all(str_from_c(meta), &mn);
+            ours = m && undo_meta_is(m, mn, owner);
+            free(m);
+        }
+        if (taken && !ours) {
+            free(cand);
+            free(meta);
+            free(wcand);
+            free(wmcand);
+            continue;
+        }
+        slot = cand;
+        metapath = meta;
+        wslot = wcand;
+        wmeta = wmcand;
+    }
+    if (slot && !CopyFileW(full, wslot, FALSE)) {
+        free(slot);
+        slot = NULL;
+    }
+    if (slot) {
+        /* the label lands after the bytes: a slot without one is invisible to
+         * every later probe, never mis-adopted by a colliding path */
+        HANDLE m = CreateFileW(wmeta, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (m != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(m, owner, (DWORD)strlen(owner), &written, NULL);
+            CloseHandle(m);
+        }
+    }
+    free(metapath);
+    free(wmeta);
+    free(wslot);
+    free(owner);
+    free(dir);
     return slot;
 }
 
