@@ -12091,7 +12091,10 @@ static const char KK_HELP[] =
     "  KK_IMG_MAX_EDGE 贴图长边像素上限（默认 1568，<64 关闭）；\r\n"
     "    KK_IMG_MAX_BYTES 贴图 base64 后上限（默认 8MB）\r\n"
     "  KK_DUMP_REQ=<路径> 把每次发出的请求体覆盖写到该文件（查「这轮为什么\r\n"
-    "    比日志里的消息大」）；KK_FORCE_CONSOLE 重定向下仍按 VT 输出（测试用）\r\n";
+    "    比日志里的消息大」）；KK_FORCE_CONSOLE 重定向下仍按 VT 输出（测试用）\r\n"
+    "  KK_GOAL_ROUNDS / KK_GOAL_MINUTES / KK_GOAL_TOKENS goal 模式的轮数、\r\n"
+    "    分钟数与累计 token 预算\r\n"
+    "  KK_LEGACY_CP 非 UTF-8 文件的读取码页（默认取控制台输出码页）\r\n";
 
 static void config_print_missing(const struct config *cfg)
 {
@@ -12540,6 +12543,161 @@ static void st_undo(void)
     st_check(undo_meta_is(label, 16, label), "undo: meta label matches itself");
 }
 
+/* End-to-end over the real flow: keep, reuse, and — the part a unit test
+ * cannot reach — the collision branch, forced by pre-claiming the slot the
+ * second path would take and labeling it as someone else's. Everything runs
+ * against a sandboxed %LOCALAPPDATA% so the real undo directory is untouched;
+ * the process exits right after, so re-pointing the globals is safe. */
+static void st_undo_keep(void)
+{
+    char dir[512];
+    DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
+    if (!dn || dn >= sizeof dir)
+        return;
+    char *real_lapp = env_get("LOCALAPPDATA");
+    char *sandbox = xasprintf("%skk_selftest_app", dir);
+    wchar_t *wsb = path_to_w(str_from_c(sandbox));
+    CreateDirectoryW(wsb, NULL);
+    free(wsb);
+    SetEnvironmentVariableA("LOCALAPPDATA", sandbox);
+    dirs_init(); /* re-point the undo root into the sandbox */
+
+    char *tgt = xasprintf("%skk_selftest_tgt.txt", dir);
+    wchar_t *wt = path_to_w(str_from_c(tgt));
+    wchar_t fullw[32768];
+    DWORD fn = GetFullPathNameW(wt, 32768, fullw, NULL);
+    free(wt);
+    char *full = fn && fn < 32768 ? utf8_from_w(fullw) : NULL;
+    st_check(file_write_all(str_from_c(tgt), "first bytes", 11) == 0,
+             "undo: fixture written");
+
+    char *slot = undo_keep(str_from_c(tgt));
+    st_check(slot != NULL, "undo: existing file gets a slot");
+    if (slot) {
+        size_t sn = 0;
+        char *sc = file_read_all(str_from_c(slot), &sn);
+        st_check(sc && sn == 11 && memcmp(sc, "first bytes", 11) == 0,
+                 "undo: slot holds the pre-image bytes");
+        free(sc);
+
+        char *mp = xasprintf("%s.meta", slot);
+        size_t mn = 0;
+        char *m = file_read_all(str_from_c(mp), &mn);
+        st_check(m && full && undo_meta_is(m, mn, full),
+                 "undo: .meta names the owner");
+        free(m);
+        free(mp);
+
+        st_check(file_write_all(str_from_c(tgt), "second bytes", 12) == 0,
+                 "undo: fixture overwritten");
+        char *slot2 = undo_keep(str_from_c(tgt));
+        st_check(slot2 && strcmp(slot, slot2) == 0,
+                 "undo: repeat edit reuses its own slot");
+        sc = slot2 ? file_read_all(str_from_c(slot2), &sn) : NULL;
+        st_check(sc && sn == 12 && memcmp(sc, "second bytes", 12) == 0,
+                 "undo: slot refreshed to the new pre-image");
+        free(sc);
+        free(slot2);
+        free(slot);
+    }
+
+    /* collision: P2 would hash to a free slot — pre-claim it and label it as
+     * tgt's, so undo_keep(P2) has to move to the ~2 sibling and leave the
+     * claimed bytes alone */
+    char *p2 = xasprintf("%skk_selftest_p2.txt", dir);
+    wchar_t *wp2 = path_to_w(str_from_c(p2));
+    wchar_t full2[32768];
+    DWORD fn2 = GetFullPathNameW(wp2, 32768, full2, NULL);
+    free(wp2);
+    st_check(file_write_all(str_from_c(p2), "p2 bytes", 8) == 0,
+             "undo: second fixture written");
+    char *claim = xasprintf("%s\\undo\\%08x", g_localapp_dir,
+                            undo_hash(full2, fn2));
+    st_check(file_write_all(str_from_c(claim), "someone else", 12) == 0,
+             "undo: colliding slot pre-claimed");
+    char *cmeta = xasprintf("%s.meta", claim);
+    st_check(full && file_write_all(str_from_c(cmeta), full, strlen(full)) == 0,
+             "undo: colliding slot labeled for another path");
+
+    char *slot3 = undo_keep(str_from_c(p2));
+    char *sibling = xasprintf("%s~2", claim);
+    st_check(slot3 && strcmp(slot3, sibling) == 0,
+             "undo: a claimed slot is not clobbered, the ~2 sibling is used");
+    size_t sn = 0;
+    char *sc = slot3 ? file_read_all(str_from_c(slot3), &sn) : NULL;
+    st_check(sc && sn == 8 && memcmp(sc, "p2 bytes", 8) == 0,
+             "undo: sibling holds the second path's pre-image");
+    free(sc);
+    sc = file_read_all(str_from_c(claim), &sn);
+    st_check(sc && sn == 12 && memcmp(sc, "someone else", 12) == 0,
+             "undo: the claimed slot's bytes survive");
+    free(sc);
+    free(sibling);
+    free(cmeta);
+    free(claim);
+    free(slot3);
+    free(p2);
+    free(full);
+    DeleteFileW(path_to_w(str_from_c(tgt)));
+    free(tgt);
+    SetEnvironmentVariableA("LOCALAPPDATA", real_lapp ? real_lapp : NULL);
+    free(real_lapp);
+    free(sandbox);
+}
+
+/* The degradation path needs a real second handle: an editor-style hold
+ * (read+write access, sharing read+write out) blocks the exclusive fast open
+ * and the shared retry must still deliver the bytes. */
+static void st_locked_read(void)
+{
+    char dir[512];
+    DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
+    if (!dn || dn >= sizeof dir)
+        return;
+    char *path = xasprintf("%skk_selftest_locked.txt", dir);
+    wchar_t *wp = path_to_w(str_from_c(path));
+    HANDLE f = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        free(wp);
+        free(path);
+        st_check(0, "slurp: fixture writable");
+        return;
+    }
+    DWORD wrote = 0;
+    WriteFile(f, "locked bytes", 12, &wrote, NULL);
+    CloseHandle(f);
+
+    HANDLE hold = CreateFileW(wp, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hold == INVALID_HANDLE_VALUE) {
+        st_check(0, "slurp: editor-style hold acquired");
+    } else {
+        int locked = 0;
+        size_t n = 0;
+        char *data = file_slurp(str_from_c(path), &n, &locked, NULL, 0, 0);
+        st_check(data && locked == 1 && n == 12
+                 && memcmp(data, "locked bytes", 12) == 0,
+                 "slurp: locked file degrades to a shared read");
+        free(data);
+        st_check(file_locked(str_from_c(path)) == 1,
+                 "file_locked: probe agrees while the hold is open");
+        CloseHandle(hold);
+
+        locked = 0;
+        data = file_slurp(str_from_c(path), &n, &locked, NULL, 0, 0);
+        st_check(data && locked == 0 && n == 12,
+                 "slurp: released file reads on the fast path");
+        free(data);
+        st_check(file_locked(str_from_c(path)) == 0,
+                 "file_locked: released file is not locked");
+    }
+    DeleteFileW(wp);
+    free(wp);
+    free(path);
+}
+
 static void st_config(void)
 {
     char dir[512];
@@ -12719,6 +12877,8 @@ static int selftest_run(void)
     st_u8();
     st_transcode();
     st_undo();
+    st_undo_keep();
+    st_locked_read();
     st_config();
     st_delta();
 
