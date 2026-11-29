@@ -12070,6 +12070,7 @@ static const char KK_HELP[] =
     "  --key KEY           API 密钥（环境变量 KK_API_KEY）\r\n"
     "  --model MODEL       模型 id（环境变量 KK_MODEL）\r\n"
     "  --version           打印版本\r\n"
+    "  --selftest          运行内置纯函数自测后退出（CI 用，失败退出 1）\r\n"
     "  -h, --help          打印本帮助\r\n"
     "不带参数启动交互式 REPL。\r\n"
     "环境变量（也可用 %APPDATA%\\kk\\config 写前三项）：\r\n"
@@ -12186,6 +12187,10 @@ static int flag_error(const char *flag, const char *why)
     return 2;
 }
 
+/* `kk --selftest`: the pure-function tests live one section below — they run
+ * before any session state exists and exit 1 on a failure, so CI gates on them. */
+static int selftest_run(void);
+
 int wmain(int argc, wchar_t **wargv)
 {
     SetUnhandledExceptionFilter(kk_crash_filter);
@@ -12229,6 +12234,10 @@ int wmain(int argc, wchar_t **wargv)
             out_printf("kk " KK_VERSION "\r\n");
             ps_kill();
             return 0;
+        } else if (strcmp(a, "--selftest") == 0) {
+            int rc = selftest_run();
+            ps_kill();
+            return rc;
         } else if (strcmp(a, "--base") == 0 || strcmp(a, "--key") == 0
                    || strcmp(a, "--model") == 0) {
             if (i + 1 >= argc)
@@ -12264,4 +12273,445 @@ int wmain(int argc, wchar_t **wargv)
     config_free(&cfg);
     ps_kill();
     return rc;
+}
+
+/* ==========================================================================
+ * 11. selftest — `kk --selftest`
+ * ==========================================================================
+ * Pure-function tests over the layers a build can exercise without a
+ * terminal, a session, or a network: json, utf8, the transcode pair, buf/str
+ * basics, the config reader, the undo slot hashing and the SSE delta reader.
+ * CI runs this after every build; a failure prints the broken check and the
+ * process exits 1. Not a framework — one counter, one printer — this file
+ * has no dependencies to mock and no state to set up.
+ *
+ * The delta reader is driven exactly as the network drives it: one state, a
+ * sequence of SSE data payloads, the final assembly checked against what the
+ * DOM definition of the protocol must produce. Builds with KK_TEST_SEAMS
+ * additionally replay every payload with the fast scan off and demand the
+ * same state, so the zero-allocation reader has to keep matching its DOM
+ * fallback bit for bit. */
+
+static int st_total, st_failed;
+
+static void st_check(int ok, const char *what)
+{
+    st_total++;
+    if (!ok) {
+        st_failed++;
+        out_printf("selftest FAIL: %s\r\n", what);
+    }
+}
+
+static void st_basics(void)
+{
+    struct buf b = BUF_INIT;
+    buf_appends(&b, "he");
+    buf_appendf(&b, "%d", 7);
+    buf_appendc(&b, 'l');
+    buf_append_n(&b, "lo!", 2);
+    char *s = buf_detach(&b);
+    st_check(strcmp(s, "he7llo") == 0, "buf: appends compose in order");
+    free(s);
+
+    buf_append_cp(&b, 0x1F600);
+    st_check(b.len == 4 && memcmp(b.p, "\xF0\x9F\x98\x80", 4) == 0,
+             "buf: append_cp emits UTF-8");
+    buf_free(&b);
+
+    char *f = xasprintf("%s-%d-%c", "x", 42, 'k');
+    st_check(strcmp(f, "x-42-k") == 0, "xasprintf: basic formats");
+    free(f);
+
+    struct str t = { "abcdef", 3 };
+    st_check(str_eqc(t, "abc") && !str_eqc(t, "abd") && !str_eqc(t, "ab"),
+             "str: compare honors the slice length, not NULs");
+    char *d = str_dupz(t);
+    st_check(strcmp(d, "abc") == 0, "str: dupz copies n bytes");
+    free(d);
+
+    st_check(mem_find("aabab", 5, "ab", 2) == "aabab" + 1,
+             "mem_find: first hit wins");
+    st_check(mem_find("abc", 3, "z", 1) == NULL, "mem_find: miss");
+    st_check(mem_count("aXbXc", 5, "X", 1) == 2
+             && mem_count("aaaa", 4, "aa", 2) == 2
+             && mem_count("ab", 2, "abc", 3) == 0,
+             "mem_count: non-overlapping occurrences");
+    st_check(mem_rfind("abcabc", 6, 'b') == "abcabc" + 4,
+             "mem_rfind: last hit wins");
+    st_check(mem_rfind("abc", 3, 'z') == NULL, "mem_rfind: miss");
+
+    struct arena a;
+    arena_init(&a, 4096);
+    void *p1 = arena_alloc(&a, 100);
+    arena_reset(&a);
+    void *p2 = arena_alloc(&a, 100);
+    st_check(p1 && p2, "arena: alloc survives reset");
+    arena_free(&a);
+}
+
+static void st_json(void)
+{
+    struct arena a;
+    arena_init(&a, 4096);
+
+    const char *esc = "{\"a\":\"A\\u4f60\\ud83d\\ude00\\t\\\"q\\\"\",\"b\":1}";
+    struct jnode *r = json_parse(&a, esc, strlen(esc));
+    st_check(r && r->tag == J_OBJ, "json: object parses");
+    char *d = jstr_dupz(jobj_get(r, "a"));
+    st_check(d && strcmp(d, "A\xE4\xBD\xA0" "\xF0\x9F\x98\x80" "\t\"q\"") == 0,
+             "json: \\u escapes decode, surrogate pairs join");
+    free(d);
+    struct jnode *nb = jobj_get(r, "b");
+    st_check(nb && nb->tag == J_NUM && nb->inum == 1,
+             "json: integer keeps its exact value");
+
+    const char *arr = "[1,-2,2.5,true,false,null,\"s\",{},[]]";
+    struct jnode *av = json_parse(&a, arr, strlen(arr));
+    st_check(av && av->tag == J_ARR, "json: array parses");
+    const uint8_t want[] = { J_NUM, J_NUM, J_NUM, J_TRUE, J_FALSE,
+                             J_NULL, J_STR, J_OBJ, J_ARR };
+    int tags_ok = 1;
+    size_t k = 0;
+    for (struct jnode *it = av ? av->head : NULL; it; it = it->next, k++)
+        if (it->tag != want[k])
+            tags_ok = 0;
+    st_check(tags_ok && k == 9, "json: member tags in order");
+    struct jnode *third = av->head->next->next;
+    st_check(third->inum == 2 && third->num == 2.5,
+             "json: fractional number keeps both views");
+
+    const char *nest = "{\"o\":{\"k\":\"v\"},\"e\":{}}";
+    struct jnode *nv = json_parse(&a, nest, strlen(nest));
+    char *kv = jstr_dupz(jobj_get(jobj_get(nv, "o"), "k"));
+    st_check(kv && strcmp(kv, "v") == 0, "json: nested lookup");
+    free(kv);
+    st_check(!jobj_get(jobj_get(nv, "e"), "k") && !jobj_get(NULL, "k"),
+             "json: missing keys are NULL, never a crash");
+
+    char *ls = jstr_dupz(json_parse(&a, "\"\\ud83dX\"", strlen("\"\\ud83dX\"")));
+    st_check(ls && strcmp(ls, "\xEF\xBF\xBD" "X") == 0,
+             "json: lone high surrogate degrades to U+FFFD");
+    free(ls);
+
+    st_check(!json_parse(&a, "", 0), "json: empty input fails");
+    st_check(!json_parse(&a, "{\"a\"", 4), "json: unterminated object fails");
+    st_check(!json_parse(&a, "[1,2", 4), "json: unterminated array fails");
+    st_check(!json_parse(&a, "{\"a\":}", 6),
+             "json: a value is required after ':'");
+
+    struct buf eb = BUF_INIT;
+    json_escape_append(&eb, "a\"b\\c\x01z", 7);
+    st_check(eb.len == 14 && memcmp(eb.p, "a\\\"b\\\\c\\u0001z", 14) == 0,
+             "json_escape_append: quote, backslash, control byte");
+    buf_reset(&eb);
+    json_escape_append(&eb, "\b\f\n\r\t", 5);
+    st_check(eb.len == 10 && memcmp(eb.p, "\\b\\f\\n\\r\\t", 10) == 0,
+             "json_escape_append: the named escapes");
+    buf_reset(&eb);
+    json_escape_append(&eb, "plain text", 10);
+    st_check(eb.len == 10 && memcmp(eb.p, "plain text", 10) == 0,
+             "json_escape_append: clean run stays verbatim");
+    buf_free(&eb);
+
+    arena_reset(&a);
+    struct jnode *again = json_parse(&a, "[7]", 3);
+    st_check(again && again->tag == J_ARR && again->head
+             && again->head->inum == 7, "json: arena reuse after reset");
+    arena_free(&a);
+}
+
+static void st_u8(void)
+{
+    uint32_t cp;
+    st_check(u8_decode("a", 1, &cp) == 1 && cp == 'a', "u8: ASCII decodes");
+    st_check(u8_step("\xE4\xBD\xA0", 3, &cp) == 3 && cp == 0x4F60,
+             "u8: 3-byte sequence decodes");
+    st_check(u8_step("\xF0\x9F\x98\x80", 4, &cp) == 4 && cp == 0x1F600,
+             "u8: 4-byte sequence decodes");
+    st_check(u8_step("\xFF", 1, &cp) == 1 && cp == 0xFFFD,
+             "u8: stray byte advances 1 as FFFD");
+    st_check(u8_step("\xC0\x80", 2, &cp) == 1 && cp == 0xFFFD,
+             "u8: overlong encoding rejected");
+    st_check(u8_step("\xED\xA0\x80", 3, &cp) == 1 && cp == 0xFFFD,
+             "u8: surrogate range rejected");
+    st_check(u8_step("\xE4\xBD", 2, &cp) == 1 && cp == 0xFFFD,
+             "u8: truncated sequence rejected");
+    st_check(u8_step("", 0, &cp) == 1,
+             "u8: empty input still advances (never spins)");
+
+    char tmp[4];
+    st_check(u8_encode(0x4F60, tmp) == 3
+             && memcmp(tmp, "\xE4\xBD\xA0", 3) == 0, "u8: encode 3-byte");
+    st_check(u8_encode(0x1F600, tmp) == 4
+             && memcmp(tmp, "\xF0\x9F\x98\x80", 4) == 0, "u8: encode 4-byte");
+    st_check(u8_encode(0x80, tmp) == 2 && memcmp(tmp, "\xC2\x80", 2) == 0,
+             "u8: encode 2-byte");
+    st_check(u8_encode('a', tmp) == 1 && tmp[0] == 'a', "u8: encode ASCII");
+
+    st_check(u8_len("a", 1) == 1 && u8_len("\xE4\xBD\xA0", 3) == 3
+             && u8_len("\xFF", 1) == 1,
+             "u8_len: byte length of one glyph");
+    st_check(u8_cp_width('A') == 1 && u8_cp_width(0x4F60) == 2
+             && u8_cp_width(0x1F600) == 2 && u8_cp_width(0x0301) == 0
+             && u8_cp_width(0x2190) == 2 && u8_cp_width(0x2500) == 1
+             && u8_cp_width(0xFF0C) == 2 && u8_cp_width(0) == 0,
+             "u8_cp_width: CJK/emoji 2, combining 0, box 1");
+
+    const char *s5 = "a\xE4\xBD\xA0" "b"; /* a, U+4F60, b — 5 bytes */
+    st_check(u8_prev(s5, 4) == 1 && u8_next(s5, 5, 1) == 4
+             && u8_floor(s5, 2) == 1 && u8_floor(s5, 3) == 1
+             && u8_floor(s5, 4) == 4,
+             "u8 walks: cuts never split a glyph");
+
+    st_check(visible_width("a\xE4\xBD\xA0", 4) == 3,
+             "visible_width: CJK counts 2 columns");
+    st_check(visible_width("\x1b[31mab\x1b[0m", 11) == 2,
+             "visible_width: SGR sequences are invisible");
+}
+
+static void st_transcode(void)
+{
+    /* pinned to GBK by selftest_run (KK_LEGACY_CP=936): the console guess
+     * varies by machine, the tests need one answer everywhere */
+    char *gbk = xstrdup("\xA3\xAC\xD6\xD0\xCE\xC4"); /* ，中文 in GBK */
+    size_t n = 6;
+    int re = transcode_to_utf8(&gbk, &n);
+    st_check(re == 1 && n == 9
+             && memcmp(gbk, "\xEF\xBC\x8C\xE4\xB8\xAD\xE6\x96\x87", 9) == 0,
+             "transcode: GBK in -> UTF-8 out");
+    size_t bn = 0;
+    char *back = transcode_from_utf8(gbk, n, &bn);
+    st_check(back && bn == 6
+             && memcmp(back, "\xA3\xAC\xD6\xD0\xCE\xC4", 6) == 0,
+             "transcode: UTF-8 -> the original GBK bytes");
+    free(back);
+    free(gbk);
+
+    char *u8 = xstrdup("h\xC3\xA9llo");
+    size_t un = 6;
+    st_check(transcode_to_utf8(&u8, &un) == 0 && un == 6,
+             "transcode: valid UTF-8 passes through untouched");
+    free(u8);
+
+    size_t en = 0;
+    char *empty = transcode_from_utf8("", 0, &en);
+    st_check(empty && en == 0 && empty[0] == '\0',
+             "transcode: emptying a file is a legal edit");
+    free(empty);
+
+    size_t dn = 0;
+    char *lost = transcode_from_utf8("\xF0\x9F\x98\x80", 4, &dn);
+    st_check(!lost, "transcode: unrepresentable character refuses the write");
+    free(lost);
+
+    size_t an = 0;
+    char *ascii = transcode_from_utf8("abc", 3, &an);
+    st_check(ascii && an == 3 && memcmp(ascii, "abc", 3) == 0,
+             "transcode: ASCII survives every codepage");
+    free(ascii);
+}
+
+static void st_undo(void)
+{
+    st_check(undo_hash(L"", 0) == 2166136261u,
+             "undo: FNV-1a offset basis is the empty path");
+    st_check(undo_hash(L"AbC", 3) == undo_hash(L"abc", 3),
+             "undo: hash folds ASCII case");
+    st_check(undo_hash(L"a", 1) != undo_hash(L"b", 1),
+             "undo: distinct paths hash apart");
+    const char *label = "C:\\Proj\\File.TXT";
+    st_check(undo_meta_is("c:\\proj\\file.txt", 16, label),
+             "undo: meta label matches case-insensitively");
+    st_check(!undo_meta_is("c:\\proj\\other.txt", 16, label),
+             "undo: meta label rejects a different path");
+    st_check(!undo_meta_is("c:\\proj\\file.tx", 15, label),
+             "undo: meta label rejects a different length");
+    st_check(undo_meta_is(label, 16, label), "undo: meta label matches itself");
+}
+
+static void st_config(void)
+{
+    char dir[512];
+    DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
+    if (!dn || dn >= sizeof dir)
+        return; /* nowhere to put the fixture: skip rather than fail the run */
+    char *path = xasprintf("%skk_selftest.cfg", dir);
+    static const char body[] =
+        "# comment\r\n"
+        "base_url = https://x/v1?flag=1\r\n"
+        "api_key=sk-abc\r\n"
+        "   model = m1  \r\n"
+        "ignored = x\r\n"
+        "\r\n"
+        "=novalue\r\n";
+    wchar_t *wp = path_to_w(str_from_c(path));
+    HANDLE f = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        free(wp);
+        free(path);
+        st_check(0, "config: temp fixture writable");
+        return;
+    }
+    DWORD wrote = 0;
+    WriteFile(f, body, (DWORD)(sizeof body - 1), &wrote, NULL);
+    CloseHandle(f);
+
+    struct config cfg;
+    memset(&cfg, 0, sizeof cfg);
+    config_read_file(&cfg, path);
+    st_check(cfg.base_url && strcmp(cfg.base_url, "https://x/v1?flag=1") == 0,
+             "config: spaces around '=' trimmed, README form parses");
+    st_check(cfg.api_key && strcmp(cfg.api_key, "sk-abc") == 0,
+             "config: tight key=value kept verbatim");
+    st_check(cfg.model && strcmp(cfg.model, "m1") == 0,
+             "config: indented line with padded value parses");
+    free(cfg.base_url);
+    free(cfg.api_key);
+    free(cfg.model);
+    DeleteFileW(wp);
+    free(wp);
+    free(path);
+}
+
+/* Feed one sequence of SSE data payloads through the same entry the network
+ * uses. cr->st picks the state; hooks stay NULL, the state accumulates. */
+static void st_feed(struct chat_request *cr, const char *const *pays, size_t np)
+{
+    for (size_t k = 0; k < np; k++)
+        stream_handle_data(str_from_c(pays[k]), cr);
+}
+
+/* Bit-for-bit equality of everything the payloads above can touch: this is
+ * the bar the fast scan has to clear against the DOM reader. */
+static int st_stream_eq(const struct stream_state *a,
+                        const struct stream_state *b)
+{
+    if (a->finish != b->finish || a->n_calls != b->n_calls
+        || a->content.len != b->content.len
+        || a->reasoning.len != b->reasoning.len
+        || a->prompt_tokens != b->prompt_tokens
+        || a->completion_tokens != b->completion_tokens
+        || a->got_usage != b->got_usage
+        || (a->error && !b->error) || (!a->error && b->error))
+        return 0;
+    if (a->content.len && memcmp(a->content.p, b->content.p, a->content.len))
+        return 0;
+    if (a->reasoning.len
+        && memcmp(a->reasoning.p, b->reasoning.p, a->reasoning.len))
+        return 0;
+    if (a->error && strcmp(a->error, b->error) != 0)
+        return 0;
+    for (size_t k = 0; k < a->n_calls; k++) {
+        const struct stream_call *x = &a->calls[k], *y = &b->calls[k];
+        if (x->index != y->index || x->args.len != y->args.len)
+            return 0;
+        if (x->args.len && memcmp(x->args.p, y->args.p, x->args.len))
+            return 0;
+        if ((x->id && !y->id) || (!x->id && y->id)
+            || (x->id && strcmp(x->id, y->id) != 0))
+            return 0;
+        if ((x->name && !y->name) || (!x->name && y->name)
+            || (x->name && strcmp(x->name, y->name) != 0))
+            return 0;
+    }
+    return 1;
+}
+
+static void st_delta(void)
+{
+    static const char *const main_pays[] = {
+        "{\"choices\":[{\"delta\":{\"content\":\"he\"}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"th\"}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"llo\"}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,"
+            "\"id\":\"call_1\",\"function\":{\"name\":\"read\","
+            "\"arguments\":\"{\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,"
+            "\"function\":{\"arguments\":\"\\\"path\\\":1}\"}}]}}]}",
+        "{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}",
+        "{\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}",
+        "[DONE]",
+    };
+    struct stream_state st;
+    stream_state_init(&st);
+    struct chat_request cr;
+    memset(&cr, 0, sizeof cr);
+    cr.st = &st;
+    arena_init(&cr.arena, 4096);
+    st_feed(&cr, main_pays, sizeof main_pays / sizeof *main_pays);
+
+    st_check(st.content.len == 5 && memcmp(st.content.p, "hello", 5) == 0,
+             "delta: content fragments assemble in order");
+    st_check(st.reasoning.len == 2 && memcmp(st.reasoning.p, "th", 2) == 0,
+             "delta: reasoning lands in its own buffer");
+    st_check(st.n_calls == 1 && st.calls[0].index == 0
+             && st.calls[0].id && strcmp(st.calls[0].id, "call_1") == 0
+             && st.calls[0].name && strcmp(st.calls[0].name, "read") == 0
+             && st.calls[0].args.len == 10
+             && memcmp(st.calls[0].args.p, "{\"path\":1}", 10) == 0,
+             "delta: tool call assembles across fragments");
+    st_check(st.finish == FINISH_TOOL_CALLS,
+             "delta: finish_reason sticks, [DONE] does not overwrite");
+    st_check(st.got_usage == 1 && st.prompt_tokens == 5
+             && st.completion_tokens == 7, "delta: usage folds in");
+
+    struct stream_state ste;
+    stream_state_init(&ste);
+    cr.st = &ste;
+    const char *err_pay[] = { "{\"error\":{\"message\":\"boom\"}}" };
+    st_feed(&cr, err_pay, 1);
+    st_check(ste.error && strcmp(ste.error, "boom") == 0
+             && ste.finish == FINISH_ERROR,
+             "delta: API error surfaces with its message");
+
+    struct stream_state stdn;
+    stream_state_init(&stdn);
+    cr.st = &stdn;
+    const char *done_pay[] = { "[DONE]" };
+    st_feed(&cr, done_pay, 1);
+    st_check(stdn.finish == FINISH_STOP,
+             "delta: [DONE] alone means a clean stop");
+
+#ifdef KK_TEST_SEAMS
+    /* replay with the fast scan off: the zero-allocation reader must match
+     * the DOM definition bit for bit */
+    struct stream_state stdom, stdome;
+    stream_state_init(&stdom);
+    stream_state_init(&stdome);
+    g_delta_fast_off = 1;
+    cr.st = &stdom;
+    st_feed(&cr, main_pays, sizeof main_pays / sizeof *main_pays);
+    cr.st = &stdome;
+    st_feed(&cr, err_pay, 1);
+    g_delta_fast_off = 0;
+    st_check(st_stream_eq(&st, &stdom), "delta: fast scan matches the DOM");
+    st_check(st_stream_eq(&ste, &stdome),
+             "delta: error path matches the DOM");
+    stream_state_free(&stdom);
+    stream_state_free(&stdome);
+#endif
+
+    stream_state_free(&st);
+    stream_state_free(&ste);
+    arena_free(&cr.arena);
+}
+
+static int selftest_run(void)
+{
+    /* the transcode tests need one codepage answer on every machine: the
+     * console guess varies (CI runners sit on 437), so pin GBK outright */
+    _putenv("KK_LEGACY_CP=936");
+
+    st_basics();
+    st_json();
+    st_u8();
+    st_transcode();
+    st_undo();
+    st_config();
+    st_delta();
+
+    out_printf("selftest: %d checks, %d failed\r\n", st_total, st_failed);
+    return st_failed ? 1 : 0;
 }

@@ -47,6 +47,12 @@ shape; adding `/O1` takes it from 358 KB to 286 KB. `kk.map` is not incidental
 either: it is what turns the RVAs in a crash report back into function names
 offline.
 
+`kk --selftest` runs the pure-function selftest — JSON, UTF-8, the transcode
+pair, the config reader, the undo slot hashing, the SSE delta reader — and
+exits non-zero on a failure. No terminal, no session, no network, so CI runs it
+after every build; CI also compiles with `/WX` through the `CL` environment
+variable, so a new warning fails the build there without touching local flags.
+
 ## Configure
 
 Precedence is **flag > environment > config file**.
