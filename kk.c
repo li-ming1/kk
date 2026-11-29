@@ -11872,7 +11872,9 @@ static int goal_loop(struct config *cfg, struct conversation *cv,
                 GOAL_TAG "·自主任务：%s\n"
                 "规则：自主连续推进，不要向用户提问或等待确认；每轮尽量批量"
                 "并行调用工具，减少往返；全部完成时，最终回复的第一行以 ✅ "
-                "开头并附简要总结；尚未完成就继续工作。",
+                "开头并附简要总结，且必须列出你实际跑过的验证命令和它的退出码"
+                "——没跑过验证就不要打 ✅，改为如实说明还差什么、卡在哪里；"
+                "尚未完成就继续工作。",
                 task);
     struct message *um = conv_add_take(cv, "user", buf_detach(&first));
     attach_user_images(um, task);
@@ -11938,8 +11940,8 @@ static int goal_loop(struct config *cfg, struct conversation *cv,
         struct buf nudge = BUF_INIT;
         buf_appendf(&nudge,
                     GOAL_TAG "·第 %lld 轮：继续推进上面的任务，尚未完成就"
-                    "不要停；全部完成时以 ✅ 开头收尾。（剩余约 %lld 轮 / "
-                    "%lld 分钟）",
+                    "不要停；全部完成时以 ✅ 开头收尾，并附上跑过的验证命令"
+                    "与退出码。（剩余约 %lld 轮 / %lld 分钟）",
                     (long long)(round + 1),
                     (long long)(max_rounds - round),
                     (long long)(max_minutes

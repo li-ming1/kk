@@ -154,7 +154,9 @@ re-typing "继续" between rounds. Every round is a full turn — stream, tools,
 session log, auto-compaction — so a goal run behaves exactly like one long turn; it
 just continues itself with a tagged nudge instead of waiting for keystrokes.
 
-The model ends it by prefixing its final answer with ✅. Three hard stops, whichever
+The model ends it by prefixing its final answer with ✅ — which the protocol requires
+to carry the verification command it actually ran and that command's exit code, so
+the marker is a claim with evidence behind it. Three hard stops, whichever
 comes first: the ✅ marker, a budget, or you — Ctrl+C or any real message hands
 control straight back. A goal never overrules the human.
 
