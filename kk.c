@@ -8948,6 +8948,8 @@ static int edit_row_step(const char *s, size_t len, size_t cols, size_t *off,
             while (i < len && s[i] != 'm')
                 i++;
             i++; /* the final 'm' */
+            if (i > len)
+                i = len; /* bare ESC: contract is *off == len on return 0 */
             continue;
         }
         unsigned char b = (unsigned char)s[i];
@@ -9320,6 +9322,8 @@ static size_t edit_row_at(const struct editor *e, int trow, size_t tcol)
             while (off < e->text.len && e->text.p[off] != 'm')
                 off++;
             off++;
+            if (off > e->text.len)
+                off = e->text.len; /* bare ESC: never seek past the draft */
             continue;
         }
         uint32_t cp;
@@ -13120,6 +13124,32 @@ static void st_delta(void)
     arena_free(&cr.arena);
 }
 
+/* Editor row math on drafts holding raw ESC bytes: bracketed paste lets
+ * them in verbatim, and the CSI skip used to run past the buffer end. */
+static void st_editor_rows(void)
+{
+    g_term_cols = 20;
+    size_t off = 0, col = 0;
+    int row = 0;
+    st_check(edit_row_step("ab\x1B", 3, 20, &off, &row, &col) == 0
+             && off <= 3, "rows: trailing bare ESC stays in bounds");
+    off = 0; row = 0; col = 0;
+    st_check(edit_row_step("a\x1BZ", 3, 20, &off, &row, &col) == 0
+             && off <= 3, "rows: ESC without a final 'm' stays in bounds");
+    off = 0; row = 0; col = 0;
+    edit_row_step("\x1B[31mab", 7, 20, &off, &row, &col);
+    st_check(off == 7 && col == 2,
+             "rows: well-formed CSI skips without eating columns");
+
+    struct editor e;
+    memset(&e, 0, sizeof e);
+    e.text.p = "ab\x1B";
+    e.text.len = 3;
+    e.cur = 3;
+    st_check(edit_row_at(&e, 0, 5) <= 3,
+             "rows: column seek clamps at the draft end");
+}
+
 static int selftest_run(void)
 {
     /* the transcode tests need one codepage answer on every machine: the
@@ -13138,6 +13168,7 @@ static int selftest_run(void)
     st_wire();
     st_session();
     st_tool_gbk();
+    st_editor_rows();
 
     out_printf("selftest: %d checks, %d failed\r\n", st_total, st_failed);
     return st_failed ? 1 : 0;
